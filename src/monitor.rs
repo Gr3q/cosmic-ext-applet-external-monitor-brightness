@@ -5,7 +5,7 @@ use std::{
 };
 
 use cosmic::iced::{
-    futures::{SinkExt, Stream},
+    futures::{SinkExt, Stream, channel::mpsc::Sender},
     stream,
 };
 use ddc_hi::{Ddc, Display};
@@ -14,13 +14,18 @@ use crate::app::AppMsg;
 
 const BRIGHTNESS_CODE: u8 = 0x10;
 
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(2);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+const MAX_RETRY_ATTEMPTS: u32 = 8;
+
 pub type DisplayId = String;
 pub type ScreenBrightness = u16;
 
 #[derive(Debug, Clone)]
 pub struct MonitorInfo {
     pub name: String,
-    pub brightness: u16,
+    /// `None` when the monitor did not answer the brightness query.
+    pub brightness: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,140 +37,240 @@ pub enum EventToSub {
     Set(DisplayId, ScreenBrightness),
 }
 
-enum State {
-    Waiting,
-    Fetch,
-    Ready(HashMap<DisplayId, Arc<Mutex<Display>>>),
+struct CachedDisplay {
+    display: Arc<Mutex<Display>>,
+    responding: bool,
+}
+
+type Displays = HashMap<DisplayId, CachedDisplay>;
+
+struct RetrySchedule {
+    attempts: u32,
+    delay: Duration,
+}
+
+impl RetrySchedule {
+    fn new() -> Self {
+        Self {
+            attempts: 0,
+            delay: FIRST_RETRY_DELAY,
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.attempts >= MAX_RETRY_ATTEMPTS
+    }
+
+    fn advance(&mut self) {
+        self.attempts += 1;
+        self.delay = (self.delay * 2).min(MAX_RETRY_DELAY);
+    }
+}
+
+enum RescanReason {
+    Requested,
+    DisplaysMissing,
 }
 
 pub fn sub() -> impl Stream<Item = AppMsg> {
-    stream::channel(
-        100,
-        |mut output: cosmic::iced::futures::channel::mpsc::Sender<AppMsg>| async move {
-            // Keep the receiver outside `State` so rescans can leave `Ready` without
-            // disconnecting the sender while enumeration is retried.
-            let (tx, mut rx) = tokio::sync::watch::channel(EventToSub::RefreshBrightness);
-            rx.mark_unchanged();
+    stream::channel(100, |mut output: Sender<AppMsg>| async move {
+        let (tx, mut rx) = tokio::sync::watch::channel(EventToSub::RefreshBrightness);
+        rx.mark_unchanged();
 
-            let mut state = State::Waiting;
-            let mut failed_attempts = 0;
+        let mut retry = RetrySchedule::new();
 
-            let mut duration = Duration::from_millis(50);
+        loop {
+            let (mut displays, infos) = scan().await;
 
-            loop {
-                match &mut state {
-                    State::Waiting => {
-                        tokio::time::sleep(duration).await;
-                        duration *= 2;
-                        state = State::Fetch;
+            output
+                .send(AppMsg::SubscriptionReady((infos, tx.clone())))
+                .await
+                .unwrap();
+
+            if let RescanReason::Requested =
+                serve(&mut displays, &mut rx, &mut output, &mut retry).await
+            {
+                retry = RetrySchedule::new();
+            }
+        }
+    })
+}
+
+async fn scan() -> (Displays, HashMap<DisplayId, MonitorInfo>) {
+    debug!("start enumerate");
+
+    let enumerated = tokio::task::spawn_blocking(|| {
+        Display::enumerate()
+            .into_iter()
+            .map(|mut display| {
+                let brightness = read_brightness(&mut display);
+                (display, brightness)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap();
+
+    let mut displays = HashMap::new();
+    let mut infos = HashMap::new();
+
+    for (display, brightness) in enumerated {
+        let id = display.info.id.clone();
+        infos.insert(
+            id.clone(),
+            MonitorInfo {
+                name: display
+                    .info
+                    .model_name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim_end_matches('\0')
+                    .to_owned(),
+                brightness,
+            },
+        );
+        displays.insert(
+            id,
+            CachedDisplay {
+                display: Arc::new(Mutex::new(display)),
+                responding: brightness.is_some(),
+            },
+        );
+    }
+
+    debug!("end enumerate");
+
+    (displays, infos)
+}
+
+async fn serve(
+    displays: &mut Displays,
+    rx: &mut tokio::sync::watch::Receiver<EventToSub>,
+    output: &mut Sender<AppMsg>,
+    retry: &mut RetrySchedule,
+) -> RescanReason {
+    loop {
+        let some_missing = displays.len() < connected_external_outputs();
+        let some_unresponsive = displays.values().any(|d| !d.responding);
+        let should_retry = (some_missing || some_unresponsive) && !retry.exhausted();
+
+        tokio::select! {
+            changed = rx.changed() => {
+                changed.unwrap();
+                let event = rx.borrow_and_update().clone();
+                match event {
+                    EventToSub::RefreshBrightness => {
+                        refresh_brightness(displays, output, false).await;
                     }
-                    State::Fetch => {
-                        let mut res = HashMap::new();
-
-                        let mut displays = HashMap::new();
-
-                        debug!("start enumerate");
-
-                        let mut some_failed = false;
-                        for mut display in Display::enumerate() {
-                            let brightness = match display.handle.get_vcp_feature(BRIGHTNESS_CODE) {
-                                Ok(v) => v.value(),
-                                // on my machine, i get this error when starting the session
-                                // can't get_vcp_feature: DDC/CI error: Expected DDC/CI length bit
-                                // This go away after the third attempt
-                                Err(e) => {
-                                    error!("can't get_vcp_feature: {e}");
-                                    some_failed = true;
-                                    continue;
-                                }
-                            };
-                            debug_assert!(brightness <= 100);
-
-                            let mon = MonitorInfo {
-                                name: display.info.model_name.clone().unwrap_or_default(),
-                                brightness,
-                            };
-
-                            res.insert(display.info.id.clone(), mon);
-                            displays.insert(display.info.id.clone(), Arc::new(Mutex::new(display)));
-                        }
-
-                        if some_failed {
-                            failed_attempts += 1;
-                        }
-
-                        // On some monitors this error is permanent
-                        // So we mark the app as ready if at least one monitor is loaded after 5 attempts
-                        if some_failed && failed_attempts < 5 {
-                            state = State::Waiting;
-                            continue;
-                        }
-
-                        debug!("end enumerate");
-
-                        output
-                            .send(AppMsg::SubscriptionReady((res, tx.clone())))
-                            .await
-                            .unwrap();
-                        state = State::Ready(displays);
-                    }
-                    State::Ready(displays) => {
-                        rx.changed().await.unwrap();
-
-                        let last = rx.borrow_and_update().clone();
-                        match last {
-                            EventToSub::RefreshBrightness => {
-                                for (id, display) in displays {
-                                    let res = display
-                                        .lock()
-                                        .unwrap()
-                                        .handle
-                                        .get_vcp_feature(BRIGHTNESS_CODE);
-
-                                    match res {
-                                        Ok(value) => {
-                                            output
-                                                .send(AppMsg::BrightnessWasUpdated(
-                                                    id.clone(),
-                                                    value.value(),
-                                                ))
-                                                .await
-                                                .unwrap();
-                                        }
-                                        Err(err) => error!("{:?}", err),
-                                    }
-                                }
-                            }
-                            EventToSub::RescanDisplays => {
-                                // The Fetch state performs a full DDC enumeration and sends the
-                                // resulting monitor list back to the application.
-                                // Start each rescan with a fresh retry budget.
-                                failed_attempts = 0;
-                                duration = Duration::from_millis(50);
-                                state = State::Fetch;
-                            }
-                            EventToSub::Set(id, value) => {
-                                debug_assert!(value <= 100);
-                                let display = Arc::clone(displays.get_mut(&id).unwrap());
-
-                                let j = tokio::task::spawn_blocking(move || {
-                                    if let Err(err) = display
-                                        .lock()
-                                        .unwrap()
-                                        .handle
-                                        .set_vcp_feature(BRIGHTNESS_CODE, value)
-                                    {
-                                        error!("{:?}", err);
-                                    }
-                                });
-
-                                j.await.unwrap();
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                            }
-                        }
-                    }
+                    EventToSub::RescanDisplays => return RescanReason::Requested,
+                    EventToSub::Set(id, value) => set_brightness(displays, id, value).await,
                 }
             }
-        },
-    )
+            _ = tokio::time::sleep(retry.delay), if should_retry => {
+                retry.advance();
+                if some_missing {
+                    info!("fewer displays found than connected outputs, rescanning (attempt {})", retry.attempts);
+                    return RescanReason::DisplaysMissing;
+                }
+                info!("retrying unresponsive displays (attempt {})", retry.attempts);
+                refresh_brightness(displays, output, true).await;
+            }
+        }
+    }
+}
+
+async fn refresh_brightness(
+    displays: &mut Displays,
+    output: &mut Sender<AppMsg>,
+    only_unresponsive: bool,
+) {
+    for (id, cached) in displays.iter_mut() {
+        if only_unresponsive && cached.responding {
+            continue;
+        }
+
+        let display = Arc::clone(&cached.display);
+        let brightness =
+            tokio::task::spawn_blocking(move || read_brightness(&mut display.lock().unwrap()))
+                .await
+                .unwrap();
+
+        if let Some(value) = brightness {
+            cached.responding = true;
+            output
+                .send(AppMsg::BrightnessWasUpdated(id.clone(), value))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+async fn set_brightness(displays: &Displays, id: DisplayId, value: ScreenBrightness) {
+    debug_assert!(value <= 100);
+    let Some(cached) = displays.get(&id) else {
+        warn!("can't set brightness of unknown display {id}");
+        return;
+    };
+    let display = Arc::clone(&cached.display);
+
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = display
+            .lock()
+            .unwrap()
+            .handle
+            .set_vcp_feature(BRIGHTNESS_CODE, value)
+        {
+            error!("{:?}", err);
+        }
+    })
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+fn read_brightness(display: &mut Display) -> Option<u16> {
+    let name = display
+        .info
+        .model_name
+        .clone()
+        .unwrap_or_else(|| display.info.id.clone());
+
+    match display.handle.get_vcp_feature(BRIGHTNESS_CODE) {
+        Ok(v) if v.value() <= v.maximum() => Some(v.value()),
+        Ok(v) => {
+            warn!(
+                "ignoring invalid brightness of {name}: {} (max {})",
+                v.value(),
+                v.maximum()
+            );
+            None
+        }
+        Err(e) => {
+            warn!("can't get brightness of {name}: {e}");
+            None
+        }
+    }
+}
+
+fn connected_external_outputs() -> usize {
+    const INTERNAL_CONNECTORS: [&str; 4] = ["eDP", "LVDS", "DSI", "Writeback"];
+
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return 0;
+    };
+
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some((_, connector)) = name.split_once('-') else {
+                return false;
+            };
+            !INTERNAL_CONNECTORS.iter().any(|c| connector.starts_with(c))
+                && std::fs::read_to_string(entry.path().join("status"))
+                    .is_ok_and(|s| s.trim() == "connected")
+        })
+        .count()
 }

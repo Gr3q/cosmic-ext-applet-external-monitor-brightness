@@ -25,6 +25,7 @@ pub struct MonitorState {
     /// Between 0 and 1
     pub slider_brightness: f32,
     pub settings_expanded: bool,
+    pub responding: bool,
 }
 
 pub fn get_mapped_brightness(slider_brightness: f32, gamma: f32) -> u16 {
@@ -256,7 +257,9 @@ impl cosmic::Application for AppState {
             AppMsg::ToggleQuickSettings => return self.toggle_popup(PopupKind::QuickSettings),
             AppMsg::ClosePopup => return self.close_popup(),
             AppMsg::SetScreenBrightness(id, slider_brightness) => {
-                if let Some(monitor) = self.monitors.get_mut(&id) {
+                if let Some(monitor) = self.monitors.get_mut(&id)
+                    && monitor.responding
+                {
                     monitor.slider_brightness = slider_brightness;
                     let gamma = self.config.get_gamma_map(&id);
                     let b = monitor.get_mapped_brightness(gamma);
@@ -266,7 +269,7 @@ impl cosmic::Application for AppState {
             AppMsg::ChangeGlobalBrightness { delta } => {
                 let mut vec = Vec::with_capacity(self.monitors.len());
 
-                for (id, monitor) in self.monitors.iter_mut() {
+                for (id, monitor) in self.monitors.iter_mut().filter(|(_, m)| m.responding) {
                     monitor.slider_brightness = (monitor.slider_brightness + delta).clamp(0.0, 1.0);
 
                     let gamma = self.config.get_gamma_map(id);
@@ -281,7 +284,9 @@ impl cosmic::Application for AppState {
                 }
             }
             AppMsg::ToggleMinMaxBrightness(id) => {
-                if let Some(monitor) = self.monitors.get_mut(&id) {
+                if let Some(monitor) = self.monitors.get_mut(&id)
+                    && monitor.responding
+                {
                     let new_val = match monitor.slider_brightness {
                         x if x < 0.5 => 100,
                         _ => 0,
@@ -330,8 +335,12 @@ impl cosmic::Application for AppState {
                             id,
                             MonitorState {
                                 name: m.name,
-                                slider_brightness: get_slider_brightness(m.brightness, gamma_map),
+                                slider_brightness: get_slider_brightness(
+                                    m.brightness.unwrap_or_default(),
+                                    gamma_map,
+                                ),
                                 settings_expanded: false,
+                                responding: m.brightness.is_some(),
                             },
                         )
                     })
@@ -341,11 +350,14 @@ impl cosmic::Application for AppState {
             }
             AppMsg::BrightnessWasUpdated(id, brightness) => {
                 if let Some(monitor) = self.monitors.get_mut(&id) {
+                    monitor.responding = true;
                     monitor.set_slider_brightness(brightness, self.config.get_gamma_map(&id));
                 }
             }
             AppMsg::SetMonGammaMap(id, gamma) => {
-                if let Some(monitor) = self.monitors.get(&id) {
+                if let Some(monitor) = self.monitors.get(&id)
+                    && monitor.responding
+                {
                     let b = monitor.get_mapped_brightness(gamma);
                     self.send(EventToSub::Set(id.clone(), b));
                 }

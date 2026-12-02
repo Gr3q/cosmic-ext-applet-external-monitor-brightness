@@ -19,7 +19,7 @@ impl AppState {
                 .icon_button_from_handle(
                     self.monitors
                         .values()
-                        .next()
+                        .find(|m| m.responding)
                         .map(|m| brightness_icon(m.slider_brightness))
                         .unwrap_or(icon_off()),
                 )
@@ -73,11 +73,13 @@ impl AppState {
         (!self.monitors.is_empty()).then(|| {
             column::with_capacity(2)
                 .padding(8)
-                .extend(
-                    self.monitors
-                        .iter()
-                        .map(|(id, monitor)| self.monitor_view(id, monitor)),
-                )
+                .extend(self.monitors.iter().map(|(id, monitor)| {
+                    if monitor.responding {
+                        self.monitor_view(id, monitor)
+                    } else {
+                        unresponsive_monitor_view(monitor)
+                    }
+                }))
                 .into()
         })
     }
@@ -258,6 +260,21 @@ impl AppState {
         )
         .into()
     }
+}
+
+fn unresponsive_monitor_view(monitor: &MonitorState) -> Element<'_, AppMsg> {
+    row::with_capacity(2)
+        .padding(2.0)
+        .spacing(4.0)
+        .align_y(Alignment::Center)
+        .push(container(icon::icon(icon_off()).size(24)).padding(4.0))
+        .push(
+            column::with_capacity(2)
+                .padding(4.0)
+                .push(text(&monitor.name))
+                .push(text::caption(fl!("not_responding"))),
+        )
+        .into()
 }
 
 fn brightness_icon(brightness: f32) -> icon::Handle {
